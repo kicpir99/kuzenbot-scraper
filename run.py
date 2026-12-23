@@ -6,6 +6,7 @@ import dataclasses
 import time
 import random
 import os
+import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from scraper import SmiteSourceScraper
 
@@ -76,6 +77,26 @@ if TEST_GODS:
 
 dane_builds_dict = {}
 dane_stats_dict = {}
+base_url = os.environ.get("ORACLE_IP")
+
+def _get_known_detailed_urls(bog):
+    if not base_url:
+        return set()
+    try:
+        clean_url = base_url.rstrip('/')
+        resp = requests.get(f"{clean_url}/api/v1/builds/{bog.lower()}", timeout=5)
+        if resp.status_code != 200:
+            return set()
+        existing_builds = resp.json().get("builds") or []
+        return {
+            b.get("build_url")
+            for b in existing_builds
+            if b.get("build_url")
+            and b.get("ability_priority")
+            and (bog.lower() != "vulcan" or b.get("special_equipment"))
+        }
+    except Exception:
+        return set()
 
 def process_god(bog):
     time.sleep(random.uniform(1.0, 3.0)) # Lekkie opóźnienie na start wątku
@@ -84,7 +105,8 @@ def process_god(bog):
     
     # 1. Buildy Społeczności
     try:
-        dane_boga_com = scraper_engine.get_all_builds(bog)
+        known_urls = _get_known_detailed_urls(bog)
+        dane_boga_com = scraper_engine.get_all_builds(bog, known_detailed_urls=known_urls)
         if dane_boga_com and dane_boga_com.builds:
             b_data = dataclasses.asdict(dane_boga_com)
     except Exception as e:
@@ -153,6 +175,10 @@ if failed_gods:
 
 
 print("\n🎉 Wszystkie tury zakończyły pracę. Przygotowuję paczkę do wysyłki...")
+print(f"[Podsumowanie] Pobrano buildy Community dla {len(dane_builds_dict)} bogów | Statystyki dla {len(dane_stats_dict)} bogów.")
+
+if len(dane_builds_dict) == 0:
+    print("[BŁĄD KRYTYCZNY] Nie udało się pobrać żadnych buildów Community ze SmiteSource!")
 
 # Zapis pod krótkimi aliasami (bari / mulan) dla pełnej kompatybilności z serwerem i klientem
 for full_key, short_key in [("princess bari", "bari"), ("hua mulan", "mulan")]:
@@ -168,8 +194,6 @@ nowe_dane = {
     "dane_stats": dane_stats_dict
 }
 
-base_url = os.environ.get("ORACLE_IP")
-
 if base_url:
     try:
         clean_url = base_url.rstrip('/') 
@@ -179,3 +203,6 @@ if base_url:
         print(f"Błąd wysyłki na serwer Oracle: {e}")
 else:
     print("BŁĄD KRYTYCZNY: Zmienna ORACLE_IP nie została znaleziona w środowisku GitHuba!")
+
+if len(dane_builds_dict) == 0:
+    sys.exit(1)

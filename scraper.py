@@ -455,7 +455,7 @@ class SmiteSourceScraper:
             self.god_abilities_cache[god_slug] = abilities
         return abilities
 
-    def get_all_builds(self, god_name: str) -> GodData:
+    def get_all_builds(self, god_name: str, known_detailed_urls: set = None, max_detail_fetches: int = 8) -> GodData:
         clean_name = god_name.lower().strip()
         slug = self.GOD_SLUG_MAP.get(clean_name, clean_name.replace(" ", "-").replace("'", ""))
         
@@ -489,7 +489,17 @@ class SmiteSourceScraper:
                 unescaped = raw.replace(chr(92) + chr(34), chr(34)).replace(chr(92) + chr(92), chr(92))
                 try:
                     obj, _ = json.JSONDecoder().raw_decode(unescaped)
-                    extracted = obj.get("initialBuilds", {}).get("builds", [])
+                    ib = obj.get("initialBuilds", {})
+                    if isinstance(ib, dict):
+                        rows = ib.get("rows")
+                        if rows and isinstance(rows, list):
+                            extracted = [
+                                {**(row.get("card") or {}), "_row_id": row.get("id", 0)}
+                                for row in rows
+                                if isinstance(row, dict) and isinstance(row.get("card"), dict)
+                            ]
+                        else:
+                            extracted = ib.get("builds", [])
                 except Exception:
                     pass
             # 2. Fallback: wyszukiwanie tablicy builds regexem
@@ -536,10 +546,13 @@ class SmiteSourceScraper:
                         seen_raw_slugs.add(rb_slug)
                     raw_builds_with_source.append((v_kind, rb))
 
-            # Sortujemy chronologicznie po dacie utworzenia (createdAt malejąco), tak jak sort=recent na SmiteSource
+            # Sortujemy chronologicznie po dacie utworzenia (createdAt malejąco) lub rosnącym _row_id (nowy format card)
             raw_builds_with_source.sort(
-                key=lambda item: str((item[1] or {}).get("createdAt") or ""),
-                reverse=True
+                key=lambda item: (
+                    str((item[1] or {}).get("createdAt") or ""),
+                    int((item[1] or {}).get("_row_id") or 0),
+                ),
+                reverse=True,
             )
 
             if raw_builds_with_source:
@@ -548,32 +561,58 @@ class SmiteSourceScraper:
                         if not first_build_slug and rb_slug:
                             first_build_slug = rb_slug
                             
-                        # Items parsing po itemSlot
+                        # Items parsing (stary format: wspólna tablica items; nowy format: osobne *Loadout)
                         items = rb.get("items") or []
-                        
-                        # 1. Starting items (Starter + Relic + Conquest Curio + T1 item + Potions/Wards)
-                        # Odrzucamy duplikaty Curio z innych trybów (20, 21, 22)
-                        starting_items_raw = [it for it in items if it.get("isStartingBuild") and it.get("itemSlot") not in (20, 21, 22)]
-                        starting_items_sorted = sorted(starting_items_raw, key=lambda x: self.STARTER_SLOT_ORDER.get(x.get("itemSlot", 99), 99))
-                        starters = [(it.get("item") or {}).get("name") for it in starting_items_sorted if (it.get("item") or {}).get("name")]
-                        
-                        # 2. Final items: Slot 0 (Upgraded starter) + Sloty 1..6 (Core Items) + Slot 7 (Relic)
-                        final_items_raw = [it for it in items if not it.get("isStartingBuild")]
-                        upgraded_starters = [it for it in final_items_raw if it.get("itemSlot") == 0]
-                        core_items = sorted([it for it in final_items_raw if 1 <= it.get("itemSlot", 0) <= 6], key=lambda x: x.get("itemSlot", 0))
-                        relic_items = [it for it in final_items_raw if it.get("itemSlot") == 7]
-                        
-                        final_ordered = upgraded_starters + core_items + relic_items
-                        core = [(it.get("item") or {}).get("name") for it in final_ordered if (it.get("item") or {}).get("name")]
-                        relics = [(it.get("item") or {}).get("name") for it in relic_items if (it.get("item") or {}).get("name")]
-                        
-                        # 3. Consumables
-                        consumables_raw = [it for it in items if it.get("itemSlot") in (8, 9)]
-                        consumables = [(it.get("item") or {}).get("name") for it in consumables_raw if (it.get("item") or {}).get("name")]
-                        
-                        # 4. Special Equipment (np. Vulcan Inventions / Mods: sloty 11, 12, 13)
-                        special_raw = sorted([it for it in items if not it.get("isStartingBuild") and 11 <= it.get("itemSlot", 0) <= 15], key=lambda x: x.get("itemSlot", 0))
-                        special_equipment = [(it.get("item") or {}).get("name") for it in special_raw if (it.get("item") or {}).get("name")]
+                        if items:
+                            # 1. Starting items (Starter + Relic + Conquest Curio + T1 item + Potions/Wards)
+                            # Odrzucamy duplikaty Curio z innych trybów (20, 21, 22)
+                            starting_items_raw = [it for it in items if it.get("isStartingBuild") and it.get("itemSlot") not in (20, 21, 22)]
+                            starting_items_sorted = sorted(starting_items_raw, key=lambda x: self.STARTER_SLOT_ORDER.get(x.get("itemSlot", 99), 99))
+                            starters = [(it.get("item") or {}).get("name") for it in starting_items_sorted if (it.get("item") or {}).get("name")]
+                            
+                            # 2. Final items: Slot 0 (Upgraded starter) + Sloty 1..6 (Core Items) + Slot 7 (Relic)
+                            final_items_raw = [it for it in items if not it.get("isStartingBuild")]
+                            upgraded_starters = [it for it in final_items_raw if it.get("itemSlot") == 0]
+                            core_items = sorted([it for it in final_items_raw if 1 <= it.get("itemSlot", 0) <= 6], key=lambda x: x.get("itemSlot", 0))
+                            relic_items = [it for it in final_items_raw if it.get("itemSlot") == 7]
+                            
+                            final_ordered = upgraded_starters + core_items + relic_items
+                            core = [(it.get("item") or {}).get("name") for it in final_ordered if (it.get("item") or {}).get("name")]
+                            relics = [(it.get("item") or {}).get("name") for it in relic_items if (it.get("item") or {}).get("name")]
+                            
+                            # 3. Consumables
+                            consumables_raw = [it for it in items if it.get("itemSlot") in (8, 9)]
+                            consumables = [(it.get("item") or {}).get("name") for it in consumables_raw if (it.get("item") or {}).get("name")]
+                            
+                            # 4. Special Equipment (np. Vulcan Inventions / Mods: sloty 11, 12, 13)
+                            special_raw = sorted([it for it in items if not it.get("isStartingBuild") and 11 <= it.get("itemSlot", 0) <= 15], key=lambda x: x.get("itemSlot", 0))
+                            special_equipment = [(it.get("item") or {}).get("name") for it in special_raw if (it.get("item") or {}).get("name")]
+                            total_cost = sum(((it.get("item") or {}).get("totalGoldCost") or it.get("itemCost") or 0) * max(1, it.get("quantity") or 1) for it in final_items_raw)
+                        else:
+                            # Nowy format initialBuilds.rows[].card
+                            starter_raw = [it for it in (rb.get("starterLoadout") or []) if it.get("itemSlot") not in (20, 21, 22)]
+                            starting_items_sorted = sorted(starter_raw, key=lambda x: self.STARTER_SLOT_ORDER.get(x.get("itemSlot", 99), 99))
+                            starters = [(it.get("item") or {}).get("name") for it in starting_items_sorted if (it.get("item") or {}).get("name")]
+
+                            upgraded_starters = rb.get("finalStarterLoadout") or []
+                            core_items = sorted(rb.get("finalLoadout") or [], key=lambda x: x.get("itemSlot", 0))
+                            relic_items = rb.get("relicLoadout") or []
+
+                            final_ordered = upgraded_starters + core_items + relic_items
+                            core = [(it.get("item") or {}).get("name") for it in final_ordered if (it.get("item") or {}).get("name")]
+                            relics = [(it.get("item") or {}).get("name") for it in relic_items if (it.get("item") or {}).get("name")]
+
+                            consumables_raw = [
+                                it for it in (rb.get("starterLoadout") or [])
+                                if it.get("itemSlot") in (8, 9) and (it.get("item") or {}).get("purchaseScope") != "god_only"
+                            ]
+                            consumables = [(it.get("item") or {}).get("name") for it in consumables_raw if (it.get("item") or {}).get("name")]
+
+                            special_equipment = []
+                            total_cost = int(rb.get("totalCost") or 0) or sum(
+                                ((it.get("item") or {}).get("totalGoldCost") or it.get("itemCost") or 0) * max(1, it.get("quantity") or 1)
+                                for it in final_ordered
+                            )
                         
                         # Statystyki (Match evidence & win rate wg SmiteSource)
                         games = rb.get("matchEvidenceGames") or 0
@@ -585,15 +624,18 @@ class SmiteSourceScraper:
                         win_rate_val = round((wins / games) * 100) if has_evidence else 0
                         win_rate_str = f"{win_rate_val}%" if has_evidence else ""
                         tier = self._calculate_tier(match_score, games, evidence_kind)
-                        total_cost = sum(((it.get("item") or {}).get("totalGoldCost") or it.get("itemCost") or 0) * max(1, it.get("quantity") or 1) for it in final_items_raw)
                         
                         # Patch
-                        patch_obj = rb.get("patch") or {}
                         current_patch_str = self.get_current_game_patch()
-                        patch_name = patch_obj.get("patchShortName", current_patch_str) if isinstance(patch_obj, dict) else str(patch_obj)
+                        patch_short = rb.get("patchShortName")
+                        if patch_short:
+                            patch_name = str(patch_short)
+                        else:
+                            patch_obj = rb.get("patch") or {}
+                            patch_name = patch_obj.get("patchShortName", current_patch_str) if isinstance(patch_obj, dict) else (str(patch_obj) if patch_obj else current_patch_str)
                         
-                        # Aspect (sprawdzamy źródło zapytania aspect=aspect oraz obiekt talent)
-                        has_aspect = (v_kind == "recent_aspect")
+                        # Aspect (sprawdzamy źródło zapytania aspect=aspect, nowe flagi isAspect/hasTalent oraz obiekt talent)
+                        has_aspect = (v_kind == "recent_aspect") or bool(rb.get("isAspect")) or bool(rb.get("hasTalent"))
                         gods_data = rb.get("gods") or []
                         if not has_aspect and gods_data and isinstance(gods_data, list):
                             g0 = gods_data[0]
@@ -604,9 +646,11 @@ class SmiteSourceScraper:
                             
                         # Roles
                         roles = [str(r) for r in (rb.get("roles") or []) if r]
+                        if not roles and rb.get("role"):
+                            roles = [str(rb["role"])]
                         
                         # Author & Partner/Creator
-                        user_data = rb.get("user") or {}
+                        user_data = rb.get("author") or rb.get("user") or {}
                         author_name = "Unknown"
                         profiles = user_data.get("profiles") or []
                         if profiles and isinstance(profiles, list) and len(profiles) > 0:
@@ -619,14 +663,15 @@ class SmiteSourceScraper:
                             )
                         if not author_name or author_name == "Unknown":
                             author_name = (
+                                user_data.get("twitchDisplayName") or
+                                user_data.get("displayName") or
                                 user_data.get("name") or 
-                                user_data.get("displayName") or 
                                 user_data.get("username") or
                                 rb.get("authorName") or
                                 rb.get("creatorName") or
                                 "Unknown"
                             )
-                        is_partner = user_data.get("role") in ("partner", "creator") or bool(rb.get("isFeatured"))
+                        is_partner = user_data.get("role") in ("partner", "creator") or bool(rb.get("featured") or rb.get("isFeatured"))
                         
                         # Swaps (dostępne bezpośrednio w initialBuilds!)
                         optional_swaps = []
@@ -687,6 +732,21 @@ class SmiteSourceScraper:
                 seen_urls.add(b.build_url)
                 unique_builds.append(b)
 
+        # Inkrementalne pobieranie detali (swapy, siatka skilli 1-20, special_equipment) dla nowych buildów
+        known_urls = known_detailed_urls or set()
+        limit = 20 if slug == "vulcan" else max_detail_fetches
+        to_fetch = [
+            b for b in unique_builds
+            if b.build_url
+            and b.build_url not in known_urls
+            and (not b.ability_priority or (slug == "vulcan" and not b.special_equipment))
+        ][:limit]
+        if to_fetch:
+            try:
+                list(self.executor.map(self.fetch_build_details, to_fetch))
+            except Exception as e:
+                print(f"[Scraper] Nie udało się pobrać detali dla {god_name}: {e}")
+
         print(f"[Scraper] Sparsowano łącznie {len(unique_builds)} unikalnych buildów.")
         current_game_patch = self.get_current_game_patch()
         res_data = GodData(god_name=god_name.capitalize(), current_patch=current_game_patch, builds=unique_builds)
@@ -701,7 +761,13 @@ class SmiteSourceScraper:
         if not build_obj.build_url: return build_obj
         
         # Jeśli build ma już pobrane swapy, priorytet umiejętności i detale skilli, pomijamy zapytanie sieciowe!
-        if build_obj.swap_items and len(build_obj.ability_priority) >= 20 and build_obj.ability_details:
+        is_vulcan = "vulcan" in build_obj.build_url.lower()
+        if (
+            build_obj.swap_items
+            and len(build_obj.ability_priority) >= 20
+            and build_obj.ability_details
+            and (not is_vulcan or getattr(build_obj, "special_equipment", None))
+        ):
             return build_obj
             
         try:
@@ -711,6 +777,7 @@ class SmiteSourceScraper:
             
             stream = r.text
             import html
+            soup = BeautifulSoup(stream, "html.parser")
             
             # 1. Ability details (Slot 1-4)
             if not build_obj.ability_details:
@@ -734,39 +801,94 @@ class SmiteSourceScraper:
 
             # 2. Ability leveling path (1-20)
             if len(build_obj.ability_priority) < 20:
-                matches = re.findall(r'\"([1-4])-(\d+)-\d+\",\{\"style\":\{\"backgroundColor\"', stream)
-                if matches:
-                    points = sorted([(int(lvl), slot) for slot, lvl in matches], key=lambda x: x[0])
-                    build_obj.ability_priority = [slot for lvl, slot in points]
+                points = []
+                name_to_slot = {
+                    (info.get("name") or "").strip().lower(): str(slot)
+                    for slot, info in (build_obj.ability_details or {}).items()
+                    if info.get("name")
+                }
+                prog = soup.find("section", attrs={"aria-label": "Ability level progression"})
+                if prog:
+                    grid_rows = prog.find_all("div", class_="grid")
+                    for r_idx, row in enumerate(grid_rows[1:5], start=1):
+                        children = row.find_all(recursive=False)
+                        if not children:
+                            continue
+                        slot = str(r_idx)
+                        label_el = children[0]
+                        aria = (label_el.get("aria-label") or "").strip()
+                        if aria.lower().startswith("preview "):
+                            ab_name = aria[8:].strip().lower()
+                            if ab_name in name_to_slot:
+                                slot = name_to_slot[ab_name]
+                        for cell in children[1:]:
+                            txt = cell.get_text(strip=True)
+                            style = (cell.get("style") or "").lower()
+                            if txt.isdigit() and 1 <= int(txt) <= 20 and "background-color" in style:
+                                points.append((int(txt), slot))
+                if points:
+                    points.sort(key=lambda x: x[0])
+                    build_obj.ability_priority = [slot for _, slot in points]
                 else:
-                    row_to_slot = {str(i): str(i) for i in range(1, 5)}
-                    old_path = [None] * 20
-                    upgrade_indices = re.finditer(r'["\]+(\d+)-(\d+)["\]+', stream)
-                    for match in upgrade_indices:
-                        row_id, lvl_str = match.group(1), match.group(2)
-                        lookahead = stream[match.end():match.end()+300]
-                        val_match = re.search(r'children":(\d+)', lookahead)
-                        if val_match:
-                            lvl_idx = int(lvl_str) - 1
-                            if 0 <= lvl_idx < 20:
-                                old_path[lvl_idx] = row_to_slot.get(row_id, row_id)
-                    if any(old_path):
-                        build_obj.ability_priority = [x for x in old_path if x is not None]
+                    matches = re.findall(r'\"([1-4])-(\d+)-\d+\",\{\"style\":\{\"backgroundColor\"', stream)
+                    if matches:
+                        points = sorted([(int(lvl), slot) for slot, lvl in matches], key=lambda x: x[0])
+                        build_obj.ability_priority = [slot for lvl, slot in points]
+                    else:
+                        row_to_slot = {str(i): str(i) for i in range(1, 5)}
+                        old_path = [None] * 20
+                        upgrade_indices = re.finditer(r'["\]]+(\d+)-(\d+)["\]]+', stream)
+                        for match in upgrade_indices:
+                            row_id, lvl_str = match.group(1), match.group(2)
+                            lookahead = stream[match.end():match.end()+300]
+                            val_match = re.search(r'children":(\d+)', lookahead)
+                            if val_match:
+                                lvl_idx = int(lvl_str) - 1
+                                if 0 <= lvl_idx < 20:
+                                    old_path[lvl_idx] = row_to_slot.get(row_id, row_id)
+                        if any(old_path):
+                            build_obj.ability_priority = [x for x in old_path if x is not None]
 
             # 3. Swaps
             if not build_obj.swap_items:
                 swaps = []
-                for m in re.finditer(r'<p class="flex-1 text-ss-fg-muted text-xs leading-relaxed">(.*?)</p>', stream):
-                    reason = html.unescape(m.group(1)).strip()
-                    start_pos = max(0, m.start() - 2500)
-                    chunk = stream[start_pos:m.start()]
-                    labels = re.findall(r'<a[^>]+aria-label="([^"]+)"', chunk)
-                    if len(labels) >= 2:
-                        from_item = html.unescape(labels[-2])
-                        to_item = html.unescape(labels[-1])
-                        swaps.append({"from": from_item, "to": to_item, "reason": reason})
+                sw_sec = soup.find("section", id="swaps")
+                if sw_sec:
+                    for card in sw_sec.select("div.space-y-3 > div"):
+                        anchors = card.find_all("a", attrs={"aria-label": True})
+                        if len(anchors) >= 2:
+                            from_item = html.unescape(anchors[0]["aria-label"]).strip()
+                            to_item = html.unescape(anchors[1]["aria-label"]).strip()
+                            p = card.find("p")
+                            reason = (p.get_text(strip=True) if p else "") or "Situational"
+                            if from_item and to_item:
+                                swaps.append({"from": from_item, "to": to_item, "reason": reason})
+                if not swaps:
+                    for m in re.finditer(r'<p class="flex-1 text-ss-fg-muted text-xs leading-relaxed">(.*?)</p>', stream):
+                        reason = html.unescape(m.group(1)).strip()
+                        start_pos = max(0, m.start() - 2500)
+                        chunk = stream[start_pos:m.start()]
+                        labels = re.findall(r'<a[^>]+aria-label="([^"]+)"', chunk)
+                        if len(labels) >= 2:
+                            from_item = html.unescape(labels[-2])
+                            to_item = html.unescape(labels[-1])
+                            swaps.append({"from": from_item, "to": to_item, "reason": reason})
                 if swaps:
                     build_obj.swap_items = swaps
+
+            # 4. Special Equipment (np. mody Wulkana)
+            if not getattr(build_obj, "special_equipment", None):
+                sp_h2 = soup.find("h2", string=re.compile(r"Special Equipment", re.I))
+                if sp_h2 and sp_h2.parent and sp_h2.parent.parent:
+                    special_items = []
+                    seen_special = set()
+                    for img in sp_h2.parent.parent.find_all("img", attrs={"alt": True}):
+                        alt = html.unescape(img["alt"]).strip()
+                        if alt and alt not in seen_special:
+                            seen_special.add(alt)
+                            special_items.append(alt)
+                    if special_items:
+                        build_obj.special_equipment = special_items
 
             return build_obj
         except Exception as e:
