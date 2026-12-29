@@ -109,162 +109,121 @@ class SmiteSourceScraper:
         os.makedirs(self.assets_dir, exist_ok=True)
         with open(self.items_json, "w", encoding="utf-8") as f:
             json.dump(self.item_db, f, indent=4, ensure_ascii=False)
-    def fetch_master_items(self):
-        """Pobiera bazę przedmiotów z Wiki i kategoryzuje je."""
-        url = "https://wiki.smite2.com/w/Items"
-        wiki_session = requests.Session()
-        wiki_session.trust_env = False
-        try:
-            print(f"[ItemManager] Pobieranie bazy przedmiotów z Wiki: {url}")
-            response = wiki_session.get(url, timeout=10)
-            if response.status_code != 200:
-                return {}
+    STARTER_UPGRADE_MAP = {
+        "bluestone pendant": ["bluestone brooch"],
+        "bumba's cudgel": ["bumba's hammer"],
+        "bumba's golden dagger": ["bumba's spear"],
+        "conduit gem": ["archmage's gem"],
+        "death's toll": ["death's embrace"],
+        "gilded arrow": ["sharpshooter's arrow"],
+        "leather cowl": ["hunter's cowl"],
+        "sands of time": ["pendulum of the ages"],
+        "selflessness": ["heroism"],
+        "vampiric shroud": ["blood-soaked shroud"],
+        "war flag": ["war banner"],
+        "warrior's axe": ["sundering axe"],
+    }
 
-            soup = BeautifulSoup(response.text, 'html.parser')
-            
-            # Budujemy mapę href -> img_url dla precyzyjnego dopasowania ikon
-            href_to_img = {}
-            for a_tag in soup.find_all('a'):
-                img = a_tag.find('img')
-                href = a_tag.get('href')
-                if img and href:
-                    src = img.get('src')
-                    if src:
-                        href_to_img[href] = src
-            
-            # Mapowanie nagłówków do kategorii
-            mapping = {
-                "Relics": "relic",
-                "Curios": "consumable",
-                "Consumables": "consumable",
-                "Starters": "starter_t1",
-                "Upgraded Starters": "starter_t2",
-                "Tier I": "item",
-                "Tier II": "item",
-                "Tier III - Offensive": "item",
-                "Tier III - Defensive": "item",
-                "Tier III - Hybrid": "item",
-                "God Specific": "item"
+    def fetch_master_items(self):
+        """Pobiera aktualną bazę przedmiotów ze SmiteSource /items (z zachowaniem relacji starterów T1 -> T2)."""
+        url = f"{self.base_url}/items"
+        try:
+            print(f"[ItemManager] Pobieranie bazy przedmiotów ze SmiteSource: {url}")
+            response = self._get_with_retry(url, timeout=20, max_retries=3, use_session=True, label="ItemsSmiteSource")
+            if not response or response.status_code != 200:
+                print(f"[ItemManager] Nie udało się pobrać {url}.")
+                return self.item_db
+
+            unesc = response.text.replace(chr(92) + chr(34), chr(34)).replace(chr(92) + chr(92), chr(92))
+            raw_items = []
+            idx = unesc.find('"items":')
+            while idx != -1:
+                start = idx + 8
+                while start < len(unesc) and unesc[start] in " \t\n\r":
+                    start += 1
+                if start < len(unesc) and unesc[start] == "[":
+                    try:
+                        obj, _ = json.JSONDecoder().raw_decode(unesc[start:])
+                        if isinstance(obj, list) and len(obj) > 50:
+                            raw_items = obj
+                            break
+                    except Exception:
+                        pass
+                idx = unesc.find('"items":', idx + 1)
+
+            if len(raw_items) <= 100:
+                print(f"[ItemManager] Zbyt mało przedmiotów ze SmiteSource ({len(raw_items)}), zachowuję dotychczasową bazę.")
+                return self.item_db
+
+            reverse_map = {
+                t2: t1
+                for t1, t2_list in self.STARTER_UPGRADE_MAP.items()
+                for t2 in t2_list
             }
 
-            t3_headings = {"Tier III - Offensive", "Tier III - Defensive", "Tier III - Hybrid"}
-            t3_acorns = {"ashwhorl acorn", "briskberry acorn", "thistlethorn acorn"}
+            new_db = {}
+            for it in raw_items:
+                if not isinstance(it, dict) or not it.get("name"):
+                    continue
+                name_key = it["name"].strip().lower().replace("’", "'")
+                img_path = (it.get("imagePath") or "").lstrip("/")
+                img_url = f"https://cdn.smitesource.com/{img_path}" if img_path else None
+                item_type = (it.get("itemType") or "").strip()
+                bucket = (it.get("bucket") or "").strip().lower()
+                cost = int(it.get("totalGoldCost") or 0)
 
-            self.item_db = {}
-            # Wiki może mieć różne struktury, szukamy wszystkich nagłówków i kategoryzujemy linki pod nimi
-            current_category = None
-            current_heading = None
-            
-            for tag in soup.find_all(['h2', 'h3', 'h4', 'a']):
-                if tag.name in ['h2', 'h3', 'h4']:
-                    text = tag.get_text().strip().replace('[edit]', '').strip()
-                    if text in mapping:
-                        current_category = mapping[text]
-                        current_heading = text
-                    elif tag.name == 'h2' and text != "List of items":
-                        current_category = None
-                        current_heading = None
-                
-                elif current_category and tag.name == 'a':
-                    name = tag.get_text(strip=True)
-                    # Filtrowanie linków
-                    if name and not name.startswith('[') and len(name) > 1:
-                        if all(x not in name for x in ['Category:', 'File:', 'edit']):
-                            if name not in mapping:
-                                # Szukamy obrazka na podstawie href
-                                href = tag.get('href')
-                                img_url = href_to_img.get(href)
-                                
-                                if img_url and img_url.startswith('/'):
-                                    img_url = "https://wiki.smite2.com" + img_url
-
-                                name_key = name.lower().strip().replace("’", "'")
-                                if current_category in ["starter_t1", "starter_t2"]:
-                                    self.item_db[name_key] = {
-                                        "category": "starter",
-                                        "is_starter_t1": (current_category == "starter_t1"),
-                                        "is_starter_t2": (current_category == "starter_t2"),
-                                        "image_url": img_url
-                                    }
-                                else:
-                                    is_t3 = (current_heading in t3_headings) or (name_key in t3_acorns)
-                                    self.item_db[name_key] = {
-                                        "category": current_category,
-                                        "is_t3": is_t3,
-                                        "image_url": img_url
-                                    }
-            
-            # Pobieranie relacji ulepszeń dla starterów z MediaWiki API
-            base_starters = [n for n, info in self.item_db.items() if info.get("is_starter_t1")]
-            if base_starters:
-                print(f"[ItemManager] Pobieranie relacji ulepszeń dla {len(base_starters)} starterów...")
-                try:
-                    wiki_titles = []
-                    name_to_key = {}
-                    for bs in base_starters:
-                        words = bs.split()
-                        capitalized_words = []
-                        for word in words:
-                            if "'" in word:
-                                parts = word.split("'")
-                                # Część po apostrofie (np. 's') powinna być małą literą, a przed apostrofem z dużej
-                                capitalized_words.append(parts[0].capitalize() + "'" + parts[1].lower())
-                            else:
-                                capitalized_words.append(word.capitalize())
-                        title = " ".join(capitalized_words)
-                        title_key = title.lower().strip().replace("’", "'")
-                        bs_key = bs.lower().strip().replace("’", "'")
-                        wiki_titles.append(title)
-                        name_to_key[title_key] = bs_key
-                    
-                    api_url = "https://wiki.smite2.com/api.php"
-                    params = {
-                        "action": "query",
-                        "prop": "revisions",
-                        "titles": "|".join(wiki_titles),
-                        "rvslots": "*",
-                        "rvprop": "content",
-                        "format": "json"
+                if item_type == "Starter" or bucket == "starters":
+                    is_t1 = (name_key in self.STARTER_UPGRADE_MAP) or (name_key not in reverse_map and cost <= 900)
+                    is_t2 = not is_t1
+                    entry = {
+                        "category": "starter",
+                        "is_starter_t1": is_t1,
+                        "is_starter_t2": is_t2,
+                        "image_url": img_url,
+                        "image_path": img_path,
+                        "cost": cost,
                     }
-                    api_res = wiki_session.get(api_url, params=params, timeout=10)
-                    if api_res.status_code == 200:
-                        pages = api_res.json().get("query", {}).get("pages", {})
-                        for page_id, page_data in pages.items():
-                            title = page_data.get("title", "")
-                            revisions = page_data.get("revisions", [])
-                            if not revisions or not title:
-                                continue
-                            wikitext = revisions[0].get("slots", {}).get("main", {}).get("*", "")
-                            
-                            builds_into = []
-                            builds_into_match = re.search(r'==\s*Builds\s+Into\s*==\s*(.*?)(?===\s*\w|\Z)', wikitext, re.DOTALL | re.IGNORECASE)
-                            if builds_into_match:
-                                section_text = builds_into_match.group(1)
-                                links = re.findall(r'\[\[([^|\]]+)(?:\|[^\]]*)?\]\]', section_text)
-                                for link in links:
-                                    link_clean = link.strip()
-                                    if ":" not in link_clean and not link_clean.startswith("[") and len(link_clean) > 1:
-                                        builds_into.append(link_clean)
-                            
-                            if builds_into:
-                                bs_key = name_to_key.get(title.lower().strip().replace("’", "'"))
-                                if bs_key and bs_key in self.item_db:
-                                    self.item_db[bs_key]["upgrades"] = [bi.lower().strip().replace("’", "'") for bi in builds_into]
-                                    for bi in builds_into:
-                                        bi_key = bi.lower().strip().replace("’", "'")
-                                        if bi_key in self.item_db:
-                                            self.item_db[bi_key]["upgraded_from"] = bs_key
-                except Exception as ex:
-                    print(f"[ItemManager] Błąd pobierania relacji ulepszeń starterów z API Wiki: {ex}")
+                    if is_t1 and name_key in self.STARTER_UPGRADE_MAP:
+                        entry["upgrades"] = list(self.STARTER_UPGRADE_MAP[name_key])
+                    elif name_key in reverse_map:
+                        entry["upgraded_from"] = reverse_map[name_key]
+                    new_db[name_key] = entry
+                elif item_type == "Relic":
+                    new_db[name_key] = {
+                        "category": "relic",
+                        "is_t3": False,
+                        "image_url": img_url,
+                        "image_path": img_path,
+                        "cost": cost,
+                    }
+                elif item_type in ("Consumable", "Curio"):
+                    new_db[name_key] = {
+                        "category": "consumable",
+                        "is_t3": False,
+                        "image_url": img_url,
+                        "image_path": img_path,
+                        "cost": cost,
+                    }
+                else:
+                    is_t3 = (it.get("tier") == 3 or bucket == "t3")
+                    new_db[name_key] = {
+                        "category": "item",
+                        "is_t3": is_t3,
+                        "tier": it.get("tier"),
+                        "image_url": img_url,
+                        "image_path": img_path,
+                        "cost": cost,
+                    }
 
-            self._save_item_db()
-            print(f"[ItemManager] Zindeksowano {len(self.item_db)} przedmiotów z Wiki i zapisano do pliku.")
-            self.download_item_images()
+            if len(new_db) > 100:
+                self.item_db = new_db
+                self._save_item_db()
+                print(f"[ItemManager] Zindeksowano {len(self.item_db)} przedmiotów ze SmiteSource i zapisano do pliku.")
             return self.item_db
-            
+
         except Exception as e:
-            print(f"[ItemManager] Wiki jest niedostępna ({e}).")
-            return {}
+            print(f"[ItemManager] Błąd pobierania przedmiotów ze SmiteSource ({e}).")
+            return self.item_db
 
     def _check_and_download_smitesource_item_image(self, item_name, img_path):
         """Pobiera ikonę przedmiotu ze SmiteSource CDN, jeśli nie mamy jej lokalnie (przydatne dla usuniętych przedmiotów)."""

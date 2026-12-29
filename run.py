@@ -13,6 +13,12 @@ from scraper import SmiteSourceScraper
 print("Inicjalizacja potężnego silnika (Wersja Produkcyjna - PEŁNA BAZA)...")
 scraper_engine = SmiteSourceScraper()
 
+master_items = {}
+try:
+    master_items = scraper_engine.fetch_master_items() or {}
+except Exception as e:
+    print(f"[ItemManager] Błąd aktualizacji bazy przedmiotów: {e}")
+
 print("Skanowanie SmiteSource w poszukiwaniu bogów...")
 baza_bogow = []
 try:
@@ -191,7 +197,8 @@ nowe_dane = {
     "aktualizacja": str(datetime.datetime.now()),
     "wiadomosc": "Paczka Produkcyjna (Wszystkie postacie) - Potężny system Statystyk z Retry Queue!",
     "dane_builds": dane_builds_dict,
-    "dane_stats": dane_stats_dict
+    "dane_stats": dane_stats_dict,
+    "dane_items": master_items or {},
 }
 
 api_key = os.environ.get("UPDATE_API_KEY", "")
