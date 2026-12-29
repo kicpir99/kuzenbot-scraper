@@ -10,4 +10,10 @@ build/
 dist/
 *.egg-info/
 .pytest_cache/
-
+assets/
+debug_*
+smite_debug.html
+*.bin
+test_decoded.txt
+text_*.txt
+nul
