@@ -24,4 +24,5 @@ jobs:
     - name: Run Scraper
       env:
         ORACLE_IP: ${{ secrets.ORACLE_IP }}
+        UPDATE_API_KEY: ${{ secrets.UPDATE_API_KEY }}
       run: python run.py

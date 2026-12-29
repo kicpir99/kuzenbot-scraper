@@ -84,7 +84,7 @@ def _get_known_detailed_urls(bog):
         return set()
     try:
         clean_url = base_url.rstrip('/')
-        resp = requests.get(f"{clean_url}/api/v1/builds/{bog.lower()}", timeout=5)
+        resp = requests.get(f"{clean_url}/api/v1/builds/{bog.lower()}", timeout=10)
         if resp.status_code != 200:
             return set()
         existing_builds = resp.json().get("builds") or []
@@ -194,15 +194,32 @@ nowe_dane = {
     "dane_stats": dane_stats_dict
 }
 
+api_key = os.environ.get("UPDATE_API_KEY", "")
+update_failed = False
+
 if base_url:
-    try:
-        clean_url = base_url.rstrip('/') 
-        odpowiedz = requests.post(f"{clean_url}/update", json=nowe_dane)
-        print(f"Sukces: Oracle odpowiedział kodem: {odpowiedz.status_code}")
-    except Exception as e:
-        print(f"Błąd wysyłki na serwer Oracle: {e}")
+    if not api_key:
+        print("BŁĄD KRYTYCZNY: Zmienna UPDATE_API_KEY nie została znaleziona w środowisku!")
+        update_failed = True
+    else:
+        try:
+            clean_url = base_url.rstrip('/')
+            odpowiedz = requests.post(
+                f"{clean_url}/update",
+                json=nowe_dane,
+                headers={"X-API-Key": api_key},
+                timeout=60,
+            )
+            print(f"Oracle odpowiedział kodem: {odpowiedz.status_code}")
+            if odpowiedz.status_code != 200:
+                print(f"BŁĄD KRYTYCZNY: /update odrzucony (HTTP {odpowiedz.status_code}): {odpowiedz.text[:300]}")
+                update_failed = True
+        except Exception as e:
+            print(f"Błąd wysyłki na serwer Oracle: {e}")
+            update_failed = True
 else:
     print("BŁĄD KRYTYCZNY: Zmienna ORACLE_IP nie została znaleziona w środowisku GitHuba!")
+    update_failed = True
 
-if len(dane_builds_dict) == 0:
+if len(dane_builds_dict) == 0 or update_failed:
     sys.exit(1)
